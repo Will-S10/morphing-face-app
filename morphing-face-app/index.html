@@ -1,0 +1,820 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Morphing Face - Eye Tracking</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Arial', sans-serif;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            color: #fff;
+            overflow: hidden;
+        }
+
+        .container {
+            text-align: center;
+            padding: 20px;
+        }
+
+        h1 {
+            font-size: 2.5em;
+            margin-bottom: 10px;
+            text-shadow: 0 0 20px rgba(0, 150, 255, 0.5);
+        }
+
+        .subtitle {
+            font-size: 1.1em;
+            color: #aaa;
+            margin-bottom: 30px;
+        }
+
+        .canvas-container {
+            display: flex;
+            gap: 20px;
+            justify-content: center;
+            align-items: flex-start;
+            flex-wrap: wrap;
+        }
+
+        #canvas {
+            border: 3px solid #0ef;
+            border-radius: 15px;
+            box-shadow: 0 0 30px rgba(0, 238, 255, 0.3);
+            background: #000;
+        }
+
+        .debug-container {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        #debugCanvas {
+            border: 2px solid #ff6b6b;
+            border-radius: 10px;
+            box-shadow: 0 0 20px rgba(255, 107, 107, 0.3);
+            background: #000;
+        }
+
+        .debug-info {
+            background: rgba(255, 255, 255, 0.1);
+            padding: 10px;
+            border-radius: 10px;
+            font-size: 0.9em;
+            text-align: left;
+        }
+
+        .debug-info div {
+            margin: 5px 0;
+        }
+
+        #video {
+            display: none;
+        }
+
+        .status {
+            margin-top: 20px;
+            padding: 15px;
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 10px;
+            backdrop-filter: blur(10px);
+        }
+
+        .status-text {
+            font-size: 1.2em;
+            margin: 5px 0;
+        }
+
+        .morph-indicator {
+            display: inline-block;
+            padding: 5px 15px;
+            border-radius: 20px;
+            font-weight: bold;
+            transition: all 0.3s;
+        }
+
+        .human {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        }
+
+        .machine {
+            background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%);
+        }
+
+        .loading {
+            font-size: 1.5em;
+            animation: pulse 1.5s ease-in-out infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+
+        .error {
+            color: #ff4444;
+            padding: 20px;
+            background: rgba(255, 68, 68, 0.1);
+            border-radius: 10px;
+            margin-top: 20px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🤖 Morphing Face</h1>
+        <p class="subtitle">Look away from the camera to reveal the machine</p>
+        
+        <div class="canvas-container">
+            <canvas id="canvas" width="800" height="600"></canvas>
+            <div class="debug-container">
+                <canvas id="debugCanvas" width="320" height="240"></canvas>
+                <div class="debug-info">
+                    <div><strong>Debug Info:</strong></div>
+                    <div id="debugGaze">Gaze: -</div>
+                    <div id="debugDistance">Distance: -</div>
+                    <div id="debugLooking">Looking: -</div>
+                    <div id="debugMorph">Morph: 0%</div>
+                </div>
+            </div>
+        </div>
+        <video id="video" width="640" height="480" autoplay playsinline></video>
+        
+        <div class="status">
+            <div id="statusText" class="status-text loading">Initializing...</div>
+            <div id="morphStatus" class="status-text">
+                State: <span id="morphIndicator" class="morph-indicator human">HUMAN</span>
+            </div>
+        </div>
+        
+        <div id="error" class="error" style="display: none;"></div>
+    </div>
+
+    <!-- TensorFlow.js and Face Landmarks Detection -->
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-core"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-converter"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgl"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/face-landmarks-detection"></script>
+
+    <script>
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const debugCanvas = document.getElementById('debugCanvas');
+        const debugCtx = debugCanvas.getContext('2d');
+        const video = document.getElementById('video');
+        const statusText = document.getElementById('statusText');
+        const morphIndicator = document.getElementById('morphIndicator');
+        const errorDiv = document.getElementById('error');
+
+        let detector = null;
+        let morphAmount = 0; // 0 = human, 1 = machine
+        let targetMorph = 0;
+        let gazeX = 0;
+        let gazeY = 0;
+        let isLookingAtCamera = false;
+        let smileAmount = 0; // 0 = neutral, 1 = full smile
+        let lastFaceDetection = null;
+
+        // Initialize the application
+        async function init() {
+            try {
+                // Request camera access
+                statusText.textContent = 'Requesting camera access...';
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { 
+                        width: 640, 
+                        height: 480,
+                        facingMode: 'user'
+                    } 
+                });
+                video.srcObject = stream;
+                await video.play();
+
+                // Load face detection model
+                statusText.textContent = 'Loading face detection model...';
+                detector = await faceLandmarksDetection.createDetector(
+                    faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh,
+                    {
+                        runtime: 'tfjs',
+                        refineLandmarks: true,
+                        maxFaces: 1
+                    }
+                );
+
+                statusText.textContent = 'Ready! Look at the camera to morph.';
+                
+                // Start the animation loop
+                animate();
+            } catch (error) {
+                console.error('Initialization error:', error);
+                errorDiv.textContent = `Error: ${error.message}. Please allow camera access and refresh.`;
+                errorDiv.style.display = 'block';
+                statusText.textContent = 'Initialization failed';
+            }
+        }
+
+        // Main animation loop
+        async function animate() {
+            try {
+                // Detect face landmarks
+                const faces = await detector.estimateFaces(video, {
+                    flipHorizontal: false
+                });
+
+                if (faces.length > 0) {
+                    const face = faces[0];
+                    lastFaceDetection = face;
+                    processGaze(face);
+                } else {
+                    // No face detected, gradually return to neutral
+                    gazeX *= 0.95;
+                    gazeY *= 0.95;
+                    lastFaceDetection = null;
+                }
+
+                // Draw debug visualization
+                drawDebug();
+
+                // Smooth morph transition
+                morphAmount += (targetMorph - morphAmount) * 0.3;
+
+                // Update UI
+                updateStatus();
+
+                // Draw the face
+                drawFace();
+
+            } catch (error) {
+                console.error('Animation error:', error);
+            }
+
+            requestAnimationFrame(animate);
+        }
+
+        // Process gaze direction from face landmarks
+        function processGaze(face) {
+            const keypoints = face.keypoints;
+            
+            // MediaPipe FaceMesh landmark indices for eyes
+            // Left eye outline: 33, 133, 160, 159, 158, 157, 173, 153, 154, 155
+            // Right eye outline: 362, 263, 387, 386, 385, 384, 398, 380, 381, 382
+            // Left iris (if refineLandmarks enabled): 468, 469, 470, 471, 472
+            // Right iris (if refineLandmarks enabled): 473, 474, 475, 476, 477
+            
+            const leftEyeIndices = [33, 133, 160, 159, 158, 157, 173, 153, 154, 155];
+            const rightEyeIndices = [362, 263, 387, 386, 385, 384, 398, 380, 381, 382];
+            const leftIrisIndices = [468, 469, 470, 471, 472];
+            const rightIrisIndices = [473, 474, 475, 476, 477];
+            
+            // Get specific landmarks
+            const leftEye = leftEyeIndices.map(i => keypoints[i]).filter(p => p);
+            const rightEye = rightEyeIndices.map(i => keypoints[i]).filter(p => p);
+            const leftIris = leftIrisIndices.map(i => keypoints[i]).filter(p => p);
+            const rightIris = rightIrisIndices.map(i => keypoints[i]).filter(p => p);
+            const noseTip = keypoints[1]; // Nose tip
+            const foreheadCenter = keypoints[10]; // Forehead center
+            
+            if (leftEye.length > 0 && rightEye.length > 0) {
+                // Calculate eye centers
+                const leftEyeCenter = getCenter(leftEye);
+                const rightEyeCenter = getCenter(rightEye);
+                const faceCenter = {
+                    x: (leftEyeCenter.x + rightEyeCenter.x) / 2,
+                    y: (leftEyeCenter.y + rightEyeCenter.y) / 2
+                };
+
+                // Use iris position if available for better gaze tracking
+                let gazeVector = { x: 0, y: 0 };
+                if (leftIris.length > 0 && rightIris.length > 0) {
+                    const leftIrisCenter = getCenter(leftIris);
+                    const rightIrisCenter = getCenter(rightIris);
+                    
+                    // Calculate gaze from iris position relative to eye center
+                    gazeVector.x = ((leftIrisCenter.x - leftEyeCenter.x) + (rightIrisCenter.x - rightEyeCenter.x)) / 2;
+                    gazeVector.y = ((leftIrisCenter.y - leftEyeCenter.y) + (rightIrisCenter.y - rightEyeCenter.y)) / 2;
+                } else {
+                    // Fallback: use face orientation
+                    if (noseTip && foreheadCenter) {
+                        gazeVector.x = (faceCenter.x - noseTip.x) * 0.5;
+                        gazeVector.y = (faceCenter.y - noseTip.y) * 0.5;
+                    }
+                }
+
+                // Smooth gaze tracking
+                gazeX += (gazeVector.x * 10 - gazeX) * 0.5;
+                gazeY += (gazeVector.y * 10 - gazeY) * 0.5;
+
+                // Calculate distance from center (looking straight at camera)
+                const gazeDistance = Math.sqrt(gazeX * gazeX + gazeY * gazeY);
+                
+                // More sensitive threshold for easier triggering
+                const lookingThreshold = 27;
+
+                if (gazeDistance < lookingThreshold) {
+                    isLookingAtCamera = true;
+                    targetMorph = 0; // Stay human when looking at camera
+                } else {
+                    isLookingAtCamera = false;
+                    targetMorph = 1; // Morph to machine when looking away
+                }
+
+                // Detect smile using mouth landmarks
+                // Mouth corners: left 61, right 291
+                // Upper lip center: 13, Lower lip center: 14
+                const mouthLeft = keypoints[61];
+                const mouthRight = keypoints[291];
+                const upperLip = keypoints[13];
+                const lowerLip = keypoints[14];
+                
+                if (mouthLeft && mouthRight && upperLip && lowerLip) {
+                    // Calculate mouth width
+                    const mouthWidth = Math.sqrt(
+                        Math.pow(mouthRight.x - mouthLeft.x, 2) + 
+                        Math.pow(mouthRight.y - mouthLeft.y, 2)
+                    );
+                    
+                    // Calculate mouth height (vertical opening)
+                    const mouthHeight = Math.abs(lowerLip.y - upperLip.y);
+                    
+                    // Key smile indicator: vertical position of corners relative to lips
+                    // When smiling, corners lift up above the lip line
+                    const lipCenterY = (upperLip.y + lowerLip.y) / 2;
+                    const cornerAvgY = (mouthLeft.y + mouthRight.y) / 2;
+                    
+                    // Positive value = corners are higher than lips (smiling)
+                    // Negative value = corners are lower than lips (neutral/frown)
+                    const cornerLift = lipCenterY - cornerAvgY;
+                    
+                    // Normalize corner lift by mouth width to account for face size
+                    const normalizedLift = cornerLift / mouthWidth;
+                    
+                    // Simple smile detection: mainly based on corner lift
+                    // Threshold: corners need to be noticeably lifted to count as smile
+                    let smileValue = 0;
+                    if (normalizedLift > 0.05) {  // Lifted corners
+                        smileValue = Math.min(1, (normalizedLift - 0.05) * 10);
+                    }
+                    
+                    // Smooth smile transitions with higher threshold
+                    const targetSmile = smileValue > 0.2 ? smileValue : 0;
+                    smileAmount += (targetSmile - smileAmount) * 0.2;
+                }
+
+                // Update debug info
+                document.getElementById('debugGaze').textContent = 
+                    `Gaze: (${gazeX.toFixed(1)}, ${gazeY.toFixed(1)})`;
+                document.getElementById('debugDistance').textContent = 
+                    `Distance: ${gazeDistance.toFixed(1)} (threshold: ${lookingThreshold})`;
+                document.getElementById('debugLooking').textContent = 
+                    `Looking: ${isLookingAtCamera ? 'AT CAMERA ✓' : 'AWAY ✗'}`;
+                document.getElementById('debugMorph').textContent = 
+                    `Morph: ${(morphAmount * 100).toFixed(0)}% | Smile: ${(smileAmount * 100).toFixed(0)}%`;
+            }
+        }
+
+        // Helper function to get center of points
+        function getCenter(points) {
+            let sumX = 0, sumY = 0;
+            points.forEach(p => {
+                sumX += p.x;
+                sumY += p.y;
+            });
+            return {
+                x: sumX / points.length,
+                y: sumY / points.length
+            };
+        }
+
+        // Update status display
+        function updateStatus() {
+            if (morphAmount < 0.5) {
+                morphIndicator.textContent = 'HUMAN';
+                morphIndicator.className = 'morph-indicator human';
+            } else {
+                morphIndicator.textContent = 'MACHINE';
+                morphIndicator.className = 'morph-indicator machine';
+            }
+        }
+
+        // Draw the morphing face
+        function drawFace() {
+            // Clear canvas
+            ctx.fillStyle = '#000';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Face center and dimensions
+            const centerX = canvas.width / 2 + gazeX * 1;
+            const centerY = canvas.height / 2 + gazeY * 1;
+            const faceRadius = 180;
+
+            // Draw face outline (head)
+            drawHead(centerX, centerY, faceRadius);
+
+            // Draw eyes
+            const eyeY = centerY - 40;
+            const eyeSpacing = 80;
+            drawEye(centerX - eyeSpacing, eyeY, 30);
+            drawEye(centerX + eyeSpacing, eyeY, 30);
+
+            // Draw nose
+            drawNose(centerX, centerY);
+
+            // Draw mouth
+            drawMouth(centerX, centerY + 60);
+
+            // Machine elements (overlay)
+            if (morphAmount > 0.1) {
+                drawMachineElements(centerX, centerY, faceRadius);
+            }
+        }
+
+        // Draw head with morphing
+        function drawHead(x, y, radius) {
+            ctx.save();
+
+            // Create gradient based on morph
+            const gradient = ctx.createRadialGradient(x, y, radius * 0.3, x, y, radius);
+            
+            if (morphAmount < 0.5) {
+                // Human skin tones
+                gradient.addColorStop(0, lerpColor('#ffd5b4', '#778899', morphAmount * 2));
+                gradient.addColorStop(1, lerpColor('#d4a373', '#4a5568', morphAmount * 2));
+            } else {
+                // Machine metal tones
+                gradient.addColorStop(0, lerpColor('#778899', '#333', (morphAmount - 0.5) * 2));
+                gradient.addColorStop(1, lerpColor('#4a5568', '#111', (morphAmount - 0.5) * 2));
+            }
+
+            ctx.fillStyle = gradient;
+            ctx.beginPath();
+            ctx.arc(x, y, radius, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Add metallic sheen for machine
+            if (morphAmount > 0.3) {
+                ctx.globalAlpha = (morphAmount - 0.3) * 0.7;
+                ctx.strokeStyle = '#0ef';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(x - 40, y - 60, 20, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.beginPath();
+                ctx.arc(x + 50, y - 50, 15, 0, Math.PI * 2);
+                ctx.stroke();
+            }
+
+            ctx.restore();
+        }
+
+        // Draw eyes with morphing
+        function drawEye(x, y, size) {
+            ctx.save();
+
+            if (morphAmount < 0.5) {
+                // Human eye
+                ctx.fillStyle = '#fff';
+                ctx.beginPath();
+                ctx.ellipse(x, y, size, size * 0.7, 0, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Iris
+                const irisColor = lerpColor('#4a90e2', '#ff4444', morphAmount * 2);
+                ctx.fillStyle = irisColor;
+                ctx.beginPath();
+                ctx.arc(x + gazeX * 0.3, y + gazeY * 0.3, size * 0.5, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Pupil
+                ctx.fillStyle = '#000';
+                ctx.beginPath();
+                ctx.arc(x + gazeX * 0.3, y + gazeY * 0.3, size * 0.25, 0, Math.PI * 2);
+                ctx.fill();
+            } else {
+                // Machine eye - glowing red
+                const glowSize = size * (1 + Math.sin(Date.now() * 0.003) * 0.2);
+                
+                // Glow effect
+                ctx.globalAlpha = 0.3;
+                const glowGradient = ctx.createRadialGradient(x, y, 0, x, y, glowSize * 1.5);
+                glowGradient.addColorStop(0, '#ff0000');
+                glowGradient.addColorStop(1, 'rgba(255, 0, 0, 0)');
+                ctx.fillStyle = glowGradient;
+                ctx.beginPath();
+                ctx.arc(x, y, glowSize * 1.5, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Core
+                ctx.globalAlpha = 1;
+                ctx.fillStyle = '#ff0000';
+                ctx.beginPath();
+                ctx.arc(x, y, size * 0.6, 0, Math.PI * 2);
+                ctx.fill();
+
+                // Inner glow
+                ctx.fillStyle = '#ffff00';
+                ctx.beginPath();
+                ctx.arc(x, y, size * 0.3, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            ctx.restore();
+        }
+
+        // Draw nose
+        function drawNose(x, y) {
+            ctx.save();
+            
+            if (morphAmount < 0.5) {
+                // Human nose
+                ctx.strokeStyle = lerpColor('#d4a373', '#666', morphAmount * 2);
+                ctx.lineWidth = 3;
+                ctx.beginPath();
+                ctx.moveTo(x, y - 20);
+                ctx.lineTo(x - 10, y + 10);
+                ctx.moveTo(x, y - 20);
+                ctx.lineTo(x + 10, y + 10);
+                ctx.stroke();
+            } else {
+                // Machine nose - vents
+                ctx.strokeStyle = '#333';
+                ctx.fillStyle = '#000';
+                ctx.lineWidth = 2;
+                
+                for (let i = -1; i <= 1; i++) {
+                    ctx.fillRect(x + i * 8 - 2, y - 10, 4, 20);
+                }
+            }
+
+            ctx.restore();
+        }
+
+        // Draw mouth
+        function drawMouth(x, y) {
+            ctx.save();
+
+            if (morphAmount < 0.5) {
+                // Human mouth - responds to smile detection with three levels
+                ctx.strokeStyle = lerpColor('#8b6f47', '#444', morphAmount * 2);
+                ctx.lineWidth = 3;
+                
+                if (smileAmount <= 0.1) {
+                    // Neutral expression - slight downward curve
+                    ctx.beginPath();
+                    ctx.moveTo(x - 50, y);
+                    ctx.quadraticCurveTo(x, y + 5, x + 50, y);
+                    ctx.stroke();
+                } else if (smileAmount <= 0.4) {
+                    // Small smile - gentle upward curve
+                    // Interpolate between neutral and small smile
+                    const smallSmileProgress = (smileAmount - 0.1) / 0.3; // 0 to 1 in the 0.1-0.4 range
+                    const curveAmount = 5 - (smallSmileProgress * 10); // From 5 (neutral) to -5 (slight smile)
+                    ctx.beginPath();
+                    ctx.moveTo(x - 50, y);
+                    ctx.quadraticCurveTo(x, y + curveAmount, x + 50, y);
+                    ctx.stroke();
+                } else if (smileAmount <= 0.80) {
+                    // Medium smile - more pronounced upward curve
+                    // Interpolate between small and medium smile (0.4 to 0.80 range)
+                    const mediumSmileProgress = (smileAmount - 0.4) / 0.40;
+                    const curveAmount = 8 + (mediumSmileProgress * 7); // From 8 to 15 pixels (more pronounced upward smile curve)
+                    ctx.beginPath();
+                    ctx.moveTo(x - 50, y);
+                    ctx.quadraticCurveTo(x, y - curveAmount, x + 50, y);
+                    ctx.stroke();
+                } else {
+                    // Full smile - pronounced upward arc
+                    // Scale intensity for full smile (0.80 to 1.0 maps to half to big smile)
+                    const fullSmileProgress = (smileAmount - 0.80) / 0.20;
+                    const smileIntensity = 18 + (fullSmileProgress * 12); // From 18 to 30 pixels upward
+                    ctx.beginPath();
+                    ctx.arc(x, y - 10 + smileIntensity, 60, 0.2, Math.PI - 0.2);
+                    ctx.stroke();
+                }
+            } else {
+                // Machine mouth - grille
+                ctx.strokeStyle = '#222';
+                ctx.fillStyle = '#000';
+                ctx.lineWidth = 2;
+
+                // Outer frame
+                ctx.fillRect(x - 50, y - 15, 100, 30);
+                ctx.strokeRect(x - 50, y - 15, 100, 30);
+
+                // Horizontal lines
+                for (let i = 0; i < 4; i++) {
+                    ctx.beginPath();
+                    ctx.moveTo(x - 50, y - 15 + i * 10);
+                    ctx.lineTo(x + 50, y - 15 + i * 10);
+                    ctx.stroke();
+                }
+            }
+
+            ctx.restore();
+        }
+
+        // Draw machine elements overlay
+        function drawMachineElements(x, y, radius) {
+            ctx.save();
+            ctx.globalAlpha = morphAmount;
+
+            // Circuit lines
+            ctx.strokeStyle = '#0ef';
+            ctx.lineWidth = 2;
+
+            // Left side circuits
+            ctx.beginPath();
+            ctx.moveTo(x - radius + 20, y - 50);
+            ctx.lineTo(x - radius + 60, y - 50);
+            ctx.lineTo(x - radius + 60, y - 20);
+            ctx.stroke();
+
+            // Right side circuits
+            ctx.beginPath();
+            ctx.moveTo(x + radius - 20, y + 30);
+            ctx.lineTo(x + radius - 60, y + 30);
+            ctx.lineTo(x + radius - 60, y + 60);
+            ctx.stroke();
+
+            // Circuit nodes
+            ctx.fillStyle = '#0ef';
+            ctx.beginPath();
+            ctx.arc(x - radius + 60, y - 50, 4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(x + radius - 60, y + 30, 4, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Metal plates
+            ctx.globalAlpha = morphAmount * 0.5;
+            ctx.fillStyle = '#555';
+            ctx.fillRect(x - 120, y - 100, 40, 40);
+            ctx.fillRect(x + 80, y + 50, 35, 35);
+
+            // Screws
+            ctx.fillStyle = '#333';
+            const screwPositions = [
+                [x - 120, y - 100], [x - 80, y - 100],
+                [x - 120, y - 60], [x - 80, y - 60],
+                [x + 80, y + 50], [x + 115, y + 50],
+                [x + 80, y + 85], [x + 115, y + 85]
+            ];
+            screwPositions.forEach(([sx, sy]) => {
+                ctx.beginPath();
+                ctx.arc(sx, sy, 3, 0, Math.PI * 2);
+                ctx.fill();
+            });
+
+            ctx.restore();
+        }
+
+        // Interpolate between two colors
+        function lerpColor(color1, color2, t) {
+            const c1 = hexToRgb(color1);
+            const c2 = hexToRgb(color2);
+            const r = Math.round(c1.r + (c2.r - c1.r) * t);
+            const g = Math.round(c1.g + (c2.g - c1.g) * t);
+            const b = Math.round(c1.b + (c2.b - c1.b) * t);
+            return `rgb(${r}, ${g}, ${b})`;
+        }
+
+        // Convert hex color to RGB
+        function hexToRgb(hex) {
+            const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+            return result ? {
+                r: parseInt(result[1], 16),
+                g: parseInt(result[2], 16),
+                b: parseInt(result[3], 16)
+            } : { r: 0, g: 0, b: 0 };
+        }
+
+        // Draw debug visualization
+        function drawDebug() {
+            // Clear debug canvas
+            debugCtx.fillStyle = '#000';
+            debugCtx.fillRect(0, 0, debugCanvas.width, debugCanvas.height);
+
+            // Draw video feed
+            debugCtx.save();
+            debugCtx.scale(-1, 1); // Mirror horizontally
+            debugCtx.drawImage(video, -debugCanvas.width, 0, debugCanvas.width, debugCanvas.height);
+            debugCtx.restore();
+
+            // Draw face landmarks if available
+            if (lastFaceDetection) {
+                const keypoints = lastFaceDetection.keypoints;
+                const scaleX = debugCanvas.width / video.videoWidth;
+                const scaleY = debugCanvas.height / video.videoHeight;
+
+                // Draw left eye box
+                const leftEyeIndices = [33, 133, 160, 159, 158, 157, 173, 153, 154, 155];
+                drawLandmarkBox(leftEyeIndices, keypoints, scaleX, scaleY, '#00ff00', 'LEFT EYE');
+
+                // Draw right eye box
+                const rightEyeIndices = [362, 263, 387, 386, 385, 384, 398, 380, 381, 382];
+                drawLandmarkBox(rightEyeIndices, keypoints, scaleX, scaleY, '#00ff00', 'RIGHT EYE');
+
+                // Draw iris points if available
+                const leftIrisIndices = [468, 469, 470, 471, 472];
+                const rightIrisIndices = [473, 474, 475, 476, 477];
+                
+                leftIrisIndices.forEach(i => {
+                    if (keypoints[i]) {
+                        const x = debugCanvas.width - keypoints[i].x * scaleX;
+                        const y = keypoints[i].y * scaleY;
+                        debugCtx.fillStyle = '#ff0000';
+                        debugCtx.beginPath();
+                        debugCtx.arc(x, y, 2, 0, Math.PI * 2);
+                        debugCtx.fill();
+                    }
+                });
+
+                rightIrisIndices.forEach(i => {
+                    if (keypoints[i]) {
+                        const x = debugCanvas.width - keypoints[i].x * scaleX;
+                        const y = keypoints[i].y * scaleY;
+                        debugCtx.fillStyle = '#ff0000';
+                        debugCtx.beginPath();
+                        debugCtx.arc(x, y, 2, 0, Math.PI * 2);
+                        debugCtx.fill();
+                    }
+                });
+
+                // Draw gaze indicator
+                const leftEye = leftEyeIndices.map(i => keypoints[i]).filter(p => p);
+                const rightEye = rightEyeIndices.map(i => keypoints[i]).filter(p => p);
+                if (leftEye.length > 0 && rightEye.length > 0) {
+                    const leftCenter = getCenter(leftEye);
+                    const rightCenter = getCenter(rightEye);
+                    const faceX = (leftCenter.x + rightCenter.x) / 2;
+                    const faceY = (leftCenter.y + rightCenter.y) / 2;
+                    
+                    const gazeEndX = debugCanvas.width - (faceX + gazeX * 2) * scaleX;
+                    const gazeEndY = (faceY + gazeY * 2) * scaleY;
+                    const faceCenterX = debugCanvas.width - faceX * scaleX;
+                    const faceCenterY = faceY * scaleY;
+
+                    debugCtx.strokeStyle = isLookingAtCamera ? '#00ff00' : '#ff6b6b';
+                    debugCtx.lineWidth = 2;
+                    debugCtx.beginPath();
+                    debugCtx.moveTo(faceCenterX, faceCenterY);
+                    debugCtx.lineTo(gazeEndX, gazeEndY);
+                    debugCtx.stroke();
+
+                    debugCtx.fillStyle = isLookingAtCamera ? '#00ff00' : '#ff6b6b';
+                    debugCtx.beginPath();
+                    debugCtx.arc(gazeEndX, gazeEndY, 5, 0, Math.PI * 2);
+                    debugCtx.fill();
+                }
+            }
+
+            // Draw status text
+            debugCtx.fillStyle = '#fff';
+            debugCtx.font = '12px Arial';
+            debugCtx.fillText('Camera Feed + Eye Tracking', 10, 20);
+        }
+
+        // Helper to draw bounding box around landmarks
+        function drawLandmarkBox(indices, keypoints, scaleX, scaleY, color, label) {
+            const points = indices.map(i => keypoints[i]).filter(p => p);
+            if (points.length === 0) return;
+
+            let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            points.forEach(p => {
+                minX = Math.min(minX, p.x);
+                minY = Math.min(minY, p.y);
+                maxX = Math.max(maxX, p.x);
+                maxY = Math.max(maxY, p.y);
+            });
+
+            // Mirror X coordinate for display
+            const x1 = debugCanvas.width - maxX * scaleX;
+            const x2 = debugCanvas.width - minX * scaleX;
+            const y1 = minY * scaleY;
+            const y2 = maxY * scaleY;
+
+            debugCtx.strokeStyle = color;
+            debugCtx.lineWidth = 2;
+            debugCtx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+            debugCtx.fillStyle = color;
+            debugCtx.font = '10px Arial';
+            debugCtx.fillText(label, x1 + 2, y1 - 5);
+        }
+
+        // Start the application
+        init();
+    </script>
+</body>
+</html>
